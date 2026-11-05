@@ -82,7 +82,8 @@ const ordemPorCodigo = `CASE WHEN pro_codigo ~ '^[0-9]+$' THEN LENGTH(pro_codigo
    que não é a ordem de relevância que o resultado precisa ter no fim.
 */
 const consultaUnificada = `
-	WITH base AS (
+	WITH aplic AS (%s),
+	base AS (
 		SELECT
 			CAST(pc.pro_codigo AS TEXT) AS pro_codigo,
 			CAST(pc.pro_descricao AS TEXT) AS pro_descricao,
@@ -110,6 +111,7 @@ const consultaUnificada = `
 			CAST('produtos_carros' AS TEXT) AS origem,
 			0 AS prioridade_origem
 		FROM public.produtos_carros pc
+		LEFT JOIN aplic ap ON ap.pro_codigo = CAST(pc.pro_codigo AS TEXT)
 		WHERE %s
 		UNION ALL
 		SELECT
@@ -131,6 +133,7 @@ const consultaUnificada = `
 			CAST('products' AS TEXT) AS origem,
 			1 AS prioridade_origem
 		FROM public.products p
+		LEFT JOIN aplic ap ON ap.pro_codigo = CAST(p.pro_codigo AS TEXT)
 		WHERE p.active IS TRUE AND %s
 	),
 	unicos AS (
@@ -159,7 +162,36 @@ var (
 	deteccaoUmaVez     sync.Once
 	nomeCeltaEmCarros  bool
 	nomeCeltaEmProduct bool
+	temAplicacao       bool
 )
+
+/*
+   Aplicações de `products_aplicacao` ("Ônibus | AGRALE | Volare A6 … |
+   2001-2026"), várias linhas por código. É ali que mora o veículo de peça que
+   a descrição não cita: "PALHETA ONIBUS 28' PARAFUSO" (2871) só aparece em
+   "palheta onibus agrale" porque AGRALE está na aplicação.
+
+   Agregada num texto por código ANTES do JOIN: juntar linha a linha
+   multiplicaria o produto antes do DISTINCT ON, e uma subconsulta dentro do
+   concat_ws rodaria uma vez por forma pesquisada.
+
+   O texto sai sem acento e em caixa alta: a busca é normalizada assim
+   ("ônibus" → ONIBUS) e o cadastro escreve "Ônibus". O translate vem antes
+   do UPPER porque, em collation C, o UPPER do Postgres não sobe letra
+   acentuada — "ô" continuaria minúsculo e o translate maiúsculo não o pegaria.
+
+   Onde a tabela não existe o CTE devolve zero linhas com as mesmas colunas:
+   o LEFT JOIN fica sempre nulo e a consulta não muda de forma.
+*/
+const aplicacaoAgregada = `
+		SELECT pa.pro_codigo,
+			UPPER(translate(string_agg(pa.aplicacao, ' '),
+				'áàâãäéèêëíìîïóòôõöúùûüçñÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇÑ',
+				'aaaaaeeeeiiiiooooouuuucnAAAAAEEEEIIIIOOOOOUUUUCN')) AS texto
+		FROM public.products_aplicacao pa
+		GROUP BY pa.pro_codigo`
+
+const aplicacaoAusente = `SELECT NULL::text AS pro_codigo, NULL::text AS texto WHERE FALSE`
 
 func colunaExiste(db *sql.DB, tabela, coluna string) bool {
 	var existe bool
@@ -179,8 +211,9 @@ func detectarColunas(db *sql.DB) {
 	deteccaoUmaVez.Do(func() {
 		nomeCeltaEmCarros = colunaExiste(db, "produtos_carros", "nomeCelta")
 		nomeCeltaEmProduct = colunaExiste(db, "products", "nomeCelta")
-		log.Printf("[SCHEMA] nomeCelta: produtos_carros=%v products=%v",
-			nomeCeltaEmCarros, nomeCeltaEmProduct)
+		temAplicacao = colunaExiste(db, "products_aplicacao", "aplicacao")
+		log.Printf("[SCHEMA] nomeCelta: produtos_carros=%v products=%v | products_aplicacao=%v",
+			nomeCeltaEmCarros, nomeCeltaEmProduct, temAplicacao)
 	})
 }
 
@@ -266,6 +299,15 @@ func SearchProdutosCarrosComFiltros(db *sql.DB, search string, limit int, filtro
 	colunasProducts := `p.pro_codigo, p.name, p.brand`
 	if nomeCeltaEmProduct {
 		colunasProducts += `, p."nomeCelta"`
+	}
+
+	// Aplicação (veículo/montadora/ano) entra nos dois lados: vem do JOIN com
+	// o CTE `aplic`, já sem acento — ver `aplicacaoAgregada`.
+	colunasCarros += `, ap.texto`
+	colunasProducts += `, ap.texto`
+	cteAplicacao := aplicacaoAusente
+	if temAplicacao {
+		cteAplicacao = aplicacaoAgregada
 	}
 
 	var params []interface{}
@@ -475,7 +517,7 @@ func SearchProdutosCarrosComFiltros(db *sql.DB, search string, limit int, filtro
 	idxLimite := paramIndex
 	params = append(params, limit)
 
-	query := fmt.Sprintf(consultaUnificada, condCarros, condProducts, ordenacao, idxLimite)
+	query := fmt.Sprintf(consultaUnificada, cteAplicacao, condCarros, condProducts, ordenacao, idxLimite)
 
 	rows, err := db.Query(query, params...)
 	if err != nil {
