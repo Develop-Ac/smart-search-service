@@ -31,7 +31,7 @@ func main() {
 		}
 	}
 	
-	log.Printf("Database path: %s", dbPath)
+	log.Printf("Database path: %s", semCredenciais(dbPath))
 
 	corsOrigin := os.Getenv("CORS_ORIGIN")
 	if corsOrigin == "" {
@@ -67,6 +67,9 @@ func main() {
 		log.Fatalf("Erro ao conectar ao banco de dados: %v", err)
 	}
 	defer db.Close()
+
+	// Índice das aplicações (ver `aplicacoes.go`), recarregado em segundo plano.
+	IniciarAplicacoes(db)
 
 	// Inicializa router Gin
 	router := gin.Default()

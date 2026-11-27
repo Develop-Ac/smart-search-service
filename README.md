@@ -118,6 +118,24 @@ GET /api/search?q=palio&limit=500&categoria=<id-da-categoria>
 Sem isso, "PALIO" + categoria P/BRISA devolvia zero no portal: os 500 melhores
 para "PALIO" eram outras peças, e o filtro vinha depois do corte.
 
+#### Busca pela aplicação (`products_aplicacao`)
+
+- Uma peça entra "só pela aplicação" quando **uma mesma linha** de aplicação
+  dela, junto com a descrição/código do produto, cobre todas as palavras.
+  "saveiro 2010" não casa uma peça com `Saveiro | 1997-1999` e
+  `Gol | 2008-2013` (linhas diferentes).
+- Ano digitado (4 dígitos, 1950 até o ano que vem) casa pela **faixa** do
+  último trecho da linha (`2001-2003, 2005` cobre 2002 e 2005, não 2004) e
+  também como texto ("Peugeot 2008").
+- As aplicações ficam num índice em memória (sem acento, caixa alta),
+  carregado ao subir e recarregado a cada 10 min; se a recarga falha, o
+  índice anterior continua.
+- Cada item da resposta traz `so_aplicacao` (bool). Quando `true`, traz também
+  `aplicacao_texto` (a linha que fez a peça entrar, a primeira em ordem
+  alfabética) e `aplicacao_outras` (quantas outras linhas também serviriam).
+  Quem casa direto vem antes; filtros valem para os dois grupos e o `limit`
+  vale POR grupo (até `limit` diretos + até `limit` só pela aplicação).
+
 ### Listar Todos os Produtos
 
 ```bash

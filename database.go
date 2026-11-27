@@ -4,12 +4,13 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 type Product struct {
@@ -54,7 +55,7 @@ const colunasResultado = `pro_codigo, pro_descricao, referencia, brand,
 	carro_8, ano_8,
 	carro_9, ano_9,
 	carro_10, ano_10,
-	status, origem`
+	status, origem, so_aplicacao, pm`
 
 // Ordena código como número sem precisar convertê-lo: entre códigos de dígitos,
 // o mais curto vem antes e, no mesmo tamanho, a ordem textual já é a numérica.
@@ -80,9 +81,14 @@ const ordemPorCodigo = `CASE WHEN pro_codigo ~ '^[0-9]+$' THEN LENGTH(pro_codigo
    de `produtos_carros` (0) e some a de `products` (1). Ele mora num CTE
    separado porque o DISTINCT ON obriga o ORDER BY a começar pelo pro_codigo,
    que não é a ordem de relevância que o resultado precisa ter no fim.
+
+   Peça que entra só pela aplicação (ver `aplicacoes.go`) vem só do lado
+   `products`, com `so_aplicacao` verdadeiro e `pm` = máscara das palavras
+   que o próprio produto casa. Se o mesmo código casa direto em
+   `produtos_carros`, o DISTINCT ON fica com essa linha (prioridade 0).
 */
 const consultaUnificada = `
-	WITH aplic AS (%s),
+	WITH %s
 	base AS (
 		SELECT
 			CAST(pc.pro_codigo AS TEXT) AS pro_codigo,
@@ -109,9 +115,10 @@ const consultaUnificada = `
 			CAST(pc.carro_10 AS TEXT) AS carro_10, CAST(pc.ano_10 AS TEXT) AS ano_10,
 			CAST(pc.status AS TEXT) AS status,
 			CAST('produtos_carros' AS TEXT) AS origem,
-			0 AS prioridade_origem
+			0 AS prioridade_origem,
+			FALSE AS so_aplicacao,
+			0 AS pm
 		FROM public.produtos_carros pc
-		LEFT JOIN aplic ap ON ap.pro_codigo = CAST(pc.pro_codigo AS TEXT)
 		WHERE %s
 		UNION ALL
 		SELECT
@@ -131,21 +138,47 @@ const consultaUnificada = `
 			NULL::text AS carro_10, NULL::text AS ano_10,
 			NULL::text AS status,
 			CAST('products' AS TEXT) AS origem,
-			1 AS prioridade_origem
-		FROM public.products p
-		LEFT JOIN aplic ap ON ap.pro_codigo = CAST(p.pro_codigo AS TEXT)
+			1 AS prioridade_origem,
+			%s AS so_aplicacao,
+			%s AS pm
+		FROM %s
 		WHERE p.active IS TRUE AND %s
 	),
 	unicos AS (
 		SELECT DISTINCT ON (pro_codigo) *
 		FROM base
-		ORDER BY pro_codigo, prioridade_origem
+		ORDER BY pro_codigo, prioridade_origem, so_aplicacao
 	)
-	SELECT ` + colunasResultado + `
-	FROM unicos
-	ORDER BY %s
-	LIMIT $%d
+	%s
 `
+
+/*
+   rodapeConsulta corta e ordena o resultado final.
+
+   Com ramo de aplicação o teto vale POR GRUPO: até `limit` peças que casam
+   direto e até `limit` que entram só pela aplicação. Com um teto único, uma
+   busca larga ("saveiro") enchia o limite só de diretos e nenhuma peça da
+   aplicação chegava ao comprador. A ordem não muda: todos os diretos, depois
+   os da aplicação, cada grupo na ordenação de relevância.
+
+   Sem ramo de aplicação todo mundo é direto, e basta o LIMIT.
+*/
+func rodapeConsulta(comAplicacao bool, ordenacao string, idxLimite int) string {
+	if !comAplicacao {
+		return fmt.Sprintf(`SELECT `+colunasResultado+`
+	FROM unicos
+	ORDER BY so_aplicacao, %s
+	LIMIT $%d`, ordenacao, idxLimite)
+	}
+	return fmt.Sprintf(`, numerados AS (
+		SELECT *, ROW_NUMBER() OVER (PARTITION BY so_aplicacao ORDER BY %[1]s) AS posicao
+		FROM unicos
+	)
+	SELECT `+colunasResultado+`
+	FROM numerados
+	WHERE posicao <= $%[2]d
+	ORDER BY so_aplicacao, %[1]s`, ordenacao, idxLimite)
+}
 
 /*
    `nomeCelta` é coluna nova e pode não existir ainda em todo ambiente.
@@ -164,34 +197,6 @@ var (
 	nomeCeltaEmProduct bool
 	temAplicacao       bool
 )
-
-/*
-   Aplicações de `products_aplicacao` ("Ônibus | AGRALE | Volare A6 … |
-   2001-2026"), várias linhas por código. É ali que mora o veículo de peça que
-   a descrição não cita: "PALHETA ONIBUS 28' PARAFUSO" (2871) só aparece em
-   "palheta onibus agrale" porque AGRALE está na aplicação.
-
-   Agregada num texto por código ANTES do JOIN: juntar linha a linha
-   multiplicaria o produto antes do DISTINCT ON, e uma subconsulta dentro do
-   concat_ws rodaria uma vez por forma pesquisada.
-
-   O texto sai sem acento e em caixa alta: a busca é normalizada assim
-   ("ônibus" → ONIBUS) e o cadastro escreve "Ônibus". O translate vem antes
-   do UPPER porque, em collation C, o UPPER do Postgres não sobe letra
-   acentuada — "ô" continuaria minúsculo e o translate maiúsculo não o pegaria.
-
-   Onde a tabela não existe o CTE devolve zero linhas com as mesmas colunas:
-   o LEFT JOIN fica sempre nulo e a consulta não muda de forma.
-*/
-const aplicacaoAgregada = `
-		SELECT pa.pro_codigo,
-			UPPER(translate(string_agg(pa.aplicacao, ' '),
-				'áàâãäéèêëíìîïóòôõöúùûüçñÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇÑ',
-				'aaaaaeeeeiiiiooooouuuucnAAAAAEEEEIIIIOOOOOUUUUCN')) AS texto
-		FROM public.products_aplicacao pa
-		GROUP BY pa.pro_codigo`
-
-const aplicacaoAusente = `SELECT NULL::text AS pro_codigo, NULL::text AS texto WHERE FALSE`
 
 func colunaExiste(db *sql.DB, tabela, coluna string) bool {
 	var existe bool
@@ -301,15 +306,6 @@ func SearchProdutosCarrosComFiltros(db *sql.DB, search string, limit int, filtro
 		colunasProducts += `, p."nomeCelta"`
 	}
 
-	// Aplicação (veículo/montadora/ano) entra nos dois lados: vem do JOIN com
-	// o CTE `aplic`, já sem acento — ver `aplicacaoAgregada`.
-	colunasCarros += `, ap.texto`
-	colunasProducts += `, ap.texto`
-	cteAplicacao := aplicacaoAusente
-	if temAplicacao {
-		cteAplicacao = aplicacaoAgregada
-	}
-
 	var params []interface{}
 	paramIndex := 1
 
@@ -328,6 +324,8 @@ func SearchProdutosCarrosComFiltros(db *sql.DB, search string, limit int, filtro
 	*/
 	grupos := dicionario.Interpretar(search)
 	contemPorGrupo := make([][]condicaoDeForma, len(grupos))
+	// Condição de cada grupo no lado `products`: monta a máscara `pm`.
+	var gruposProducts []string
 
 	// Registra o parâmetro de uma forma e devolve a condição que o usa.
 	//
@@ -389,6 +387,52 @@ func SearchProdutosCarrosComFiltros(db *sql.DB, search string, limit int, filtro
 
 		condCarros = strings.Join(filtrosCarros, " AND ")
 		condProducts = strings.Join(filtrosProducts, " AND ")
+		gruposProducts = filtrosProducts
+	}
+
+	/*
+	   Entrada pela aplicação, decidida em memória (ver `aplicacoes.go`): cada
+	   linha de aplicação vira a máscara dos grupos que ela casa, e os pares
+	   (código, máscara) vão para o SQL como parâmetro. O produto entra se
+	   casa direto OU se alguma dessas máscaras completa a dele (`pm`).
+
+	   `pm` é calculada num subselect com OFFSET 0 para o Postgres não
+	   repetir os LIKE de cada grupo em cada lugar que a usa. As máscaras vão
+	   agrupadas por código e entram por LEFT JOIN (hash): um EXISTS
+	   correlacionado dentro de OR não vira semi-join e varreria todos os
+	   pares uma vez por produto.
+	*/
+	ix := indiceVigente()
+	var mascarasLinhas []uint32
+	todos := todosOsBits(len(grupos))
+	soAplicacao, pmProducts, fromProducts, cteApl := "FALSE", "0", "public.products p", ""
+	if len(grupos) > 0 && len(grupos) <= maxGruposAplicacao && len(ix.linhas) > 0 {
+		mascarasLinhas = ix.mascaras(grupos)
+		if codigos, mascaras := ix.pares(mascarasLinhas); len(codigos) > 0 {
+			cteApl = fmt.Sprintf(`apl AS (
+				SELECT pro_codigo, array_agg(mascara) AS mascaras
+				FROM unnest($%d::text[], $%d::int[]) AS u(pro_codigo, mascara)
+				GROUP BY pro_codigo),`, paramIndex, paramIndex+1)
+			params = append(params, pq.Array(codigos), pq.Array(mascaras))
+			paramIndex += 2
+
+			var bits []string
+			for g, cond := range gruposProducts {
+				bits = append(bits, fmt.Sprintf(`CASE WHEN %s THEN %d ELSE 0 END`, cond, 1<<g))
+			}
+			// O subselect só calcula `pm` para quem pode entrar: casa direto ou
+			// tem aplicação que casa alguma palavra (IN vira hash).
+			fromProducts = fmt.Sprintf(`(SELECT p.*, (%s) AS pm FROM public.products p
+				WHERE p.active IS TRUE
+				  AND (%s OR CAST(p.pro_codigo AS TEXT) IN (SELECT pro_codigo FROM apl))
+				OFFSET 0) p
+				LEFT JOIN apl ON apl.pro_codigo = CAST(p.pro_codigo AS TEXT)`,
+				strings.Join(bits, " + "), condProducts)
+			soAplicacao = fmt.Sprintf(`(p.pm <> %d)`, todos)
+			pmProducts = `p.pm`
+			condProducts = fmt.Sprintf(`(p.pm = %[1]d OR EXISTS (
+				SELECT 1 FROM unnest(apl.mascaras) m WHERE (p.pm | m) = %[1]d))`, todos)
+		}
 	}
 
 	if !filtros.vazio() {
@@ -517,7 +561,9 @@ func SearchProdutosCarrosComFiltros(db *sql.DB, search string, limit int, filtro
 	idxLimite := paramIndex
 	params = append(params, limit)
 
-	query := fmt.Sprintf(consultaUnificada, cteAplicacao, condCarros, condProducts, ordenacao, idxLimite)
+	query := fmt.Sprintf(consultaUnificada, cteApl, condCarros,
+		soAplicacao, pmProducts, fromProducts, condProducts,
+		rodapeConsulta(cteApl != "", ordenacao, idxLimite))
 
 	rows, err := db.Query(query, params...)
 	if err != nil {
@@ -540,13 +586,54 @@ func SearchProdutosCarrosComFiltros(db *sql.DB, search string, limit int, filtro
 		for i, col := range cols {
 			rowMap[col] = vals[i]
 		}
+		completarAplicacao(rowMap, ix, mascarasLinhas, todos)
 		results = append(results, rowMap)
 	}
-	return results, nil
+	return results, rows.Err()
+}
+
+/*
+   completarAplicacao fecha o contrato da resposta: `so_aplicacao` sempre
+   presente e, quando verdadeiro, a aplicação que fez a peça entrar
+   (`aplicacao_texto`) e quantas outras do mesmo código também serviriam
+   (`aplicacao_outras`). A máscara `pm` é interna e sai da resposta.
+*/
+func completarAplicacao(linha map[string]interface{}, ix *indiceAplicacoes, ms []uint32, todos uint32) {
+	so, _ := linha["so_aplicacao"].(bool)
+	linha["so_aplicacao"] = so
+	pm, _ := linha["pm"].(int64)
+	delete(linha, "pm")
+	if !so || ms == nil {
+		return
+	}
+	codigo, _ := linha["pro_codigo"].(string)
+	if texto, outras, ok := ix.escolherAplicacao(ms, codigo, uint32(pm), todos); ok {
+		linha["aplicacao_texto"] = texto
+		linha["aplicacao_outras"] = outras
+	}
+}
+
+/*
+   semCredenciais é a string de conexão como pode ir para o log: sem usuário,
+   senha nem `password=` na query. O que não for URL (formato chave=valor do
+   lib/pq) vira um marcador fixo, porque pode ter a senha em qualquer lugar.
+*/
+func semCredenciais(conexao string) string {
+	u, err := url.Parse(conexao)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<conexão oculta>"
+	}
+	u.User = nil
+	q := u.Query()
+	if q.Has("password") {
+		q.Del("password")
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
 }
 
 func InitializeDB(dbPath string) (*sql.DB, error) {
-	fmt.Printf("Connecting to database: %s\n", dbPath)
+	fmt.Printf("Connecting to database: %s\n", semCredenciais(dbPath))
 	
 	// Lista de strings de conexão para tentar
 	connectionStrings := []string{
@@ -570,7 +657,7 @@ func InitializeDB(dbPath string) (*sql.DB, error) {
 	
 	var lastErr error
 	for i, connStr := range connectionStrings {
-		fmt.Printf("Attempt %d: Trying connection: %s\n", i+1, connStr)
+		fmt.Printf("Attempt %d: Trying connection: %s\n", i+1, semCredenciais(connStr))
 		
 		db, err := sql.Open("postgres", connStr)
 		if err != nil {
